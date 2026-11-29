@@ -676,20 +676,38 @@
     input.disabled = busy;
   }
 
-  function friendlyErrorFor(response, code) {
+  // Seconds from a Retry-After header (exposed by the server's CORS headers), or 0.
+  function retryAfterSeconds(response) {
+    var value = response && response.headers ? response.headers.get("Retry-After") : null;
+    var seconds = parseInt(value, 10);
+    return seconds > 0 ? seconds : 0;
+  }
+
+  function friendlyErrorFor(response, code, serverMessage) {
     if (code === "chat_cap_reached" || response.status === 402) return CAP_REACHED_MESSAGE;
     if (code === "conversation_not_found") return CONVERSATION_EXPIRED_MESSAGE;
     if (code === "message_too_long") return MESSAGE_TOO_LONG_MESSAGE;
-    if (code === "visitor_daily_limit") return DAILY_LIMIT_MESSAGE;
-    if (ERROR_MESSAGES[response.status]) {
-      var msg = ERROR_MESSAGES[response.status];
-      if (response.status === 429) {
-        var retryAfter = response.headers.get("Retry-After");
-        if (retryAfter) msg += " (try again in " + retryAfter + "s)";
-      }
+    if (response.status === 429) {
+      // Every limit (per visitor per minute / per day, per assistant) explains itself in the body.
+      if (serverMessage) return serverMessage;
+      if (code === "visitor_daily_limit") return DAILY_LIMIT_MESSAGE;
+      var msg = ERROR_MESSAGES[429];
+      var seconds = retryAfterSeconds(response);
+      // A day-long wait reads oddly as seconds; only mention short ones.
+      if (seconds && seconds <= 300) msg += " (try again in " + seconds + "s)";
       return msg;
     }
+    if (code === "visitor_daily_limit") return DAILY_LIMIT_MESSAGE;
+    if (ERROR_MESSAGES[response.status]) return ERROR_MESSAGES[response.status];
     return DEFAULT_ERROR_MESSAGE;
+  }
+
+  // The human-readable message of a structured error body {"detail": {"code", "message"}}, or "".
+  function serverMessageFrom(detail) {
+    var message = detail && typeof detail === "object" ? detail.message : "";
+    if (typeof message !== "string") return "";
+    message = message.trim();
+    return message && message.length <= 500 ? message : "";
   }
 
   function sendMessage(text) {
@@ -736,7 +754,12 @@
             })
             .then(function (payload) {
               var detail = payload && payload.detail;
-              throw { kind: "http", response: response, code: detail && typeof detail === "object" ? detail.code : null };
+              throw {
+                kind: "http",
+                response: response,
+                code: detail && typeof detail === "object" ? detail.code : null,
+                message: serverMessageFrom(detail),
+              };
             });
         }
         return response.json().catch(function () {
@@ -758,7 +781,7 @@
           addMessage(TIMEOUT_ERROR_MESSAGE, "error");
         } else if (err && err.kind === "http") {
           if (err.code === "conversation_not_found") clearConversationId();
-          addMessage(friendlyErrorFor(err.response, err.code), "error");
+          addMessage(friendlyErrorFor(err.response, err.code, err.message), "error");
         } else if (err && err.kind === "parse") {
           addMessage(DEFAULT_ERROR_MESSAGE, "error");
         } else {

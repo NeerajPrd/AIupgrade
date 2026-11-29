@@ -253,6 +253,17 @@ def _whatsapp_digits(agent) -> str:
     return "".join(ch for ch in (getattr(agent, "lead_whatsapp_number", None) or "") if ch.isdigit())
 
 
+RATE_LIMITED_MESSAGE = "You're sending messages a bit too fast. Please wait a moment and try again."
+DAILY_LIMIT_MESSAGE = "You've reached today's message limit for this chat. Please contact us directly or try again tomorrow."
+
+
+def _too_many_requests(code: str, message: str, retry_after_s: int) -> HTTPException:
+    """Every agent-api 429 has the same shape, {"detail": {"code", "message"}} plus Retry-After, so the
+    widget can show `message` as is. CORS headers are added by PublicAgentApiCORSMiddleware."""
+    return HTTPException(status_code=429, detail={"code": code, "message": message},
+                         headers={"Retry-After": str(retry_after_s)})
+
+
 # Widget settings are read once per page view, so allow more of these than chat messages.
 CONFIG_RATE_LIMIT_PER_MINUTE = 240
 
@@ -275,7 +286,7 @@ async def widget_config(
         key=f"agent_api_config:{api_record.id}", limit=CONFIG_RATE_LIMIT_PER_MINUTE, window_s=60
     )
     if not allowed:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded.", headers={"Retry-After": "60"})
+        raise _too_many_requests("rate_limited", RATE_LIMITED_MESSAGE, retry_after_s=60)
     agent = await db.get(Agent, api_record.agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
@@ -330,19 +341,9 @@ async def _enforce_visitor_limits(request: Request, agent_id, session_id: Option
     limiter = request.app.state.limiter
     key = _visitor_key(request, agent_id, session_id)
     if not await limiter.allow(key=f"visitor_min:{key}", limit=system_setting.VISITOR_MESSAGES_PER_MINUTE, window_s=60):
-        raise HTTPException(
-            status_code=429,
-            detail={"code": "visitor_rate_limited",
-                    "message": "You're sending messages a bit too fast. Please wait a moment and try again."},
-            headers={"Retry-After": "60"},
-        )
+        raise _too_many_requests("visitor_rate_limited", RATE_LIMITED_MESSAGE, retry_after_s=60)
     if not await limiter.allow(key=f"visitor_day:{key}", limit=system_setting.VISITOR_MESSAGES_PER_DAY, window_s=86400):
-        raise HTTPException(
-            status_code=429,
-            detail={"code": "visitor_daily_limit",
-                    "message": "You've reached today's message limit for this chat. Please contact us directly or try again tomorrow."},
-            headers={"Retry-After": "3600"},
-        )
+        raise _too_many_requests("visitor_daily_limit", DAILY_LIMIT_MESSAGE, retry_after_s=3600)
 
 
 @router.post("/agent-api/{slug}/chat", operation_id="agent_chat_via_api")
@@ -391,11 +392,7 @@ async def chat_via_agent_api(
         window_s=60,
     )
     if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded. Try again in a moment.",
-            headers={"Retry-After": "60"},
-        )
+        raise _too_many_requests("rate_limited", RATE_LIMITED_MESSAGE, retry_after_s=60)
 
     # 3. Load agent
     agent = await db.get(Agent, api_record.agent_id)

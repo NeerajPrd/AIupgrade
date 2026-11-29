@@ -344,7 +344,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         return response
 
 
-class PublicAgentApiCORSMiddleware(BaseHTTPMiddleware):
+class PublicAgentApiCORSMiddleware:
     """
     The /agent-api/* chat endpoint is called directly from arbitrary
     third-party websites embedding the chat widget, authenticated by an
@@ -357,18 +357,33 @@ class PublicAgentApiCORSMiddleware(BaseHTTPMiddleware):
     it wraps outside it (Starlette's add_middleware prepends, so the
     last-added middleware runs first) and can answer preflight requests
     before the strict allowlist ever sees them.
+
+    Plain ASGI (not BaseHTTPMiddleware) so the headers go on EVERY response
+    for these paths: 429s from the rate limits, 4xx/5xx, and also an
+    unhandled exception, which would otherwise be answered by Starlette's
+    outermost ServerErrorMiddleware without any CORS headers. A response
+    the browser cannot read makes the widget say "Couldn't reach the chat
+    service" instead of showing the server's message.
     """
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if "/agent-api/" not in request.url.path:
-            return await call_next(request)
+    # Response headers a cross-origin page may read besides the CORS-safelisted ones.
+    EXPOSE_HEADERS = "Retry-After"
 
-        origin = request.headers.get("origin")
+    def __init__(self, app) -> None:
+        self.app = app
 
-        if request.method == "OPTIONS":
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or "/agent-api/" not in scope.get("path", ""):
+            await self.app(scope, receive, send)
+            return
+
+        request_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        origin = request_headers.get("origin")
+
+        if scope.get("method") == "OPTIONS":
             headers = {
                 "Access-Control-Allow-Methods": "POST, OPTIONS",
-                "Access-Control-Allow-Headers": request.headers.get(
+                "Access-Control-Allow-Headers": request_headers.get(
                     "access-control-request-headers", "Content-Type, X-API-Key"
                 ),
                 "Access-Control-Max-Age": "600",
@@ -376,17 +391,37 @@ class PublicAgentApiCORSMiddleware(BaseHTTPMiddleware):
             if origin:
                 headers["Access-Control-Allow-Origin"] = origin
                 headers["Vary"] = "Origin"
-            return Response(status_code=204, headers=headers)
+            await Response(status_code=204, headers=headers)(scope, receive, send)
+            return
 
-        response = await call_next(request)
-        # The response has already passed through the app-wide CORSMiddleware,
-        # which unconditionally stamps Access-Control-Allow-Credentials: true.
-        # This endpoint is key-authenticated, not cookie-authenticated, and
-        # must never pair a reflected/wildcard origin with allow-credentials
-        # (that combination is a browser-exploitable CORS misconfiguration).
-        if "access-control-allow-credentials" in response.headers:
-            del response.headers["access-control-allow-credentials"]
-        if origin:
-            response.headers["Access-Control-Allow-Origin"] = origin
-            response.headers["Vary"] = "Origin"
-        return response
+        response_started = False
+
+        async def send_with_cors(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                headers = MutableHeaders(scope=message)
+                # The app-wide CORSMiddleware unconditionally stamps
+                # Access-Control-Allow-Credentials: true. This endpoint is
+                # key-authenticated, not cookie-authenticated, and must never pair
+                # a reflected origin with allow-credentials (that combination is a
+                # browser-exploitable CORS misconfiguration).
+                if "access-control-allow-credentials" in headers:
+                    del headers["access-control-allow-credentials"]
+                if origin:
+                    headers["Access-Control-Allow-Origin"] = origin
+                    headers["Access-Control-Expose-Headers"] = self.EXPOSE_HEADERS
+                    headers["Vary"] = "Origin"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_cors)
+        except Exception:
+            if response_started:
+                raise
+            # Same body as the app's generic 500 handler, but readable by the widget.
+            logger.exception("Unhandled error on {}", scope.get("path"))
+            await JSONResponse(
+                status_code=500,
+                content={"status": "error", "message": "Something went very wrong!"},
+            )(scope, receive, send_with_cors)
