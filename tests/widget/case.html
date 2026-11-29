@@ -36,7 +36,8 @@
     }
     requests.push({ url: url, body: JSON.parse(opts.body), headers: opts.headers });
     var next = responses.shift() || { status: 200, body: { success: true, conversation_id: "conv-1", response: "ok" } };
-    return Promise.resolve(new Response(JSON.stringify(next.body), { status: next.status, headers: { "Content-Type": "application/json" } }));
+    var headers = Object.assign({ "Content-Type": "application/json" }, next.headers || {});
+    return Promise.resolve(new Response(JSON.stringify(next.body), { status: next.status, headers: headers }));
   };
 
   function inject(attrs) {
@@ -177,6 +178,20 @@
       responses.push({ status: 429, body: { detail: "Rate limit exceeded." } });
       return inject({}).then(function () { open(); return send("hello"); }).then(function () {
         check("429 message unchanged", lastMessage().textContent.indexOf("too fast") !== -1, lastMessage().textContent);
+      });
+    },
+    rate_limit_message_comes_from_the_429_body: function () {
+      responses.push({ status: 429, headers: { "Retry-After": "60" },
+        body: { detail: { code: "rate_limited", message: "Slow down a little, please." } } });
+      responses.push({ status: 429, headers: { "Retry-After": "60" }, body: {} });
+      return inject({}).then(function () { open(); return send("hello"); }).then(function () {
+        check("server's message shown", lastMessage().textContent === "Slow down a little, please.", lastMessage().textContent);
+        check("shown as error, not a network failure", lastMessage().classList.contains("fw-msg-error") &&
+          lastMessage().textContent.indexOf("Couldn't reach") === -1);
+        return send("again");
+      }).then(function () {
+        check("no message in the body: built-in text plus wait", lastMessage().textContent.indexOf("too fast") !== -1 &&
+          lastMessage().textContent.indexOf("(try again in 60s)") !== -1, lastMessage().textContent);
       });
     },
     conversation_saved: function () {
@@ -620,8 +635,10 @@
     },
     limit_errors_are_friendly: function () {
       responses.push({ status: 413, body: { detail: { code: "message_too_long", message: "x" } } });
-      responses.push({ status: 429, body: { detail: { code: "visitor_daily_limit", message: "x" } } });
-      responses.push({ status: 429, body: { detail: { code: "visitor_rate_limited", message: "x" } } });
+      responses.push({ status: 429, body: { detail: { code: "visitor_daily_limit",
+        message: "You've reached today's message limit for this chat. Please contact us directly or try again tomorrow." } } });
+      responses.push({ status: 429, body: { detail: { code: "visitor_rate_limited",
+        message: "You're sending messages a bit too fast. Please wait a moment and try again." } } });
       return inject({}).then(function () { open(); return send("a"); }).then(function () {
         check("too long", lastMessage().textContent === "Your message is too long. Please keep it under 1,000 characters.", lastMessage().textContent);
         return send("b");
