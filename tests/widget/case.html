@@ -93,6 +93,49 @@
     return inject(attrs).then(function () { return tick(120); }).then(function () { return bubbleStyle().width; });
   }
 
+
+  // ---- scrolling helpers
+  function longReply(lines) {
+    var out = [];
+    for (var i = 1; i <= (lines || 40); i++) out.push("Line " + i + " of a long answer about plans, prices and the free trial.");
+    return out.join("\n");
+  }
+  function box() { return q(".fw-messages"); }
+  function gapBelow() { var m = box(); return m.scrollHeight - m.scrollTop - m.clientHeight; }
+  function topOffset(el) { return el.getBoundingClientRect().top - box().getBoundingClientRect().top; }
+  function downShown() { return getComputedStyle(q(".fw-scroll-down")).display !== "none"; }
+  function reply(text, extra) {
+    var body = { success: true, conversation_id: "conv-1", response: text };
+    Object.keys(extra || {}).forEach(function (k) { body[k] = extra[k]; });
+    responses.push({ status: 200, body: body });
+  }
+  // Fill the conversation with short exchanges so the message area can scroll.
+  function fill(n) {
+    var chain = Promise.resolve();
+    for (var i = 0; i < n; i++) {
+      (function (i) { chain = chain.then(function () { reply("Short answer " + i); return send("question " + i); }); })(i);
+    }
+    return chain;
+  }
+  // Replace fetch so the next chat reply waits until release() is called.
+  function holdNextReply() {
+    var real = window.fetch, hold = {};
+    window.fetch = function (url, opts) {
+      if (url === CONFIG_URL) return real(url, opts);
+      window.fetch = real;
+      return new Promise(function (resolve) { hold.release = function () { resolve(real(url, opts)); }; });
+    };
+    return hold;
+  }
+  function longReplyAnchorChecks(label) {
+    var m = lastMessage();
+    var offset = topOffset(m);
+    check(label + ": reply starts 8px below the top", offset >= 6 && offset <= 10, offset);
+    check(label + ": reply is taller than the area", m.offsetHeight > box().clientHeight, m.offsetHeight + " vs " + box().clientHeight);
+    check(label + ": not scrolled to the bottom", gapBelow() > 50, gapBelow());
+    check(label + ": down button shown", downShown());
+  }
+
   var cases = {
     defaults: function () {
       return inject({}).then(function () {
@@ -654,6 +697,120 @@
         response: "Our assistant is unavailable right now. Please contact us directly.\n\nCall 01-5555555" } });
       return inject({}).then(function () { open(); return send("hi"); }).then(function () {
         check("shown as the assistant's reply", lastMessage().className.indexOf("fw-msg-bot") !== -1 && lastMessage().textContent.indexOf("Call 01-5555555") !== -1);
+      });
+    },
+    long_reply_anchored_at_its_start: function () {
+      return inject({}).then(function () { open(); return fill(4); }).then(function () {
+        reply(longReply(40));
+        return send("Tell me everything about your plans");
+      }).then(function () {
+        longReplyAnchorChecks("desktop");
+        var before = box().scrollTop;
+        return tick(400).then(function () {
+          check("stays anchored (no later auto-scroll)", Math.abs(box().scrollTop - before) < 1, box().scrollTop + " vs " + before);
+        });
+      });
+    },
+    phone_long_reply_anchored_at_its_start: function () {
+      return inject({ "data-quick-replies": "Pricing" }).then(function () { open(); return fill(3); }).then(function () {
+        reply(longReply(40));
+        return send("Tell me everything");
+      }).then(function () {
+        longReplyAnchorChecks("phone");
+        var r = q(".fw-scroll-down").getBoundingClientRect(), input = q(".fw-input-row").getBoundingClientRect();
+        check("phone: down button sits above the input", r.bottom <= input.top && r.width === 34, r.bottom + " " + input.top + " " + r.width);
+      });
+    },
+    long_reply_with_whatsapp_keeps_its_anchor: function () {
+      return inject({}).then(function () { open(); return fill(3); }).then(function () {
+        reply(longReply(40), { handoff: { whatsapp: "9779800000000" } });
+        return send("Tell me everything");
+      }).then(function () {
+        check("WhatsApp row shown", getComputedStyle(q(".fw-handoff")).display === "block");
+        longReplyAnchorChecks("with WhatsApp row");
+      });
+    },
+    down_button_scrolls_to_the_bottom: function () {
+      return inject({}).then(function () { open(); reply(longReply(40)); return send("Tell me everything"); }).then(function () {
+        check("down button shown under a long reply", downShown());
+        var b = q(".fw-scroll-down");
+        check("brand colour", getComputedStyle(b).backgroundColor === "rgb(79, 70, 229)", getComputedStyle(b).backgroundColor);
+        check("round", getComputedStyle(b).borderRadius === "50%");
+        check("labelled for screen readers", b.getAttribute("aria-label") === "Scroll to the latest message");
+        b.click();
+        return tick(900);
+      }).then(function () {
+        check("now at the bottom", gapBelow() <= 2, gapBelow());
+        check("down button hidden at the bottom", !downShown());
+        box().scrollTop = 0;
+        box().dispatchEvent(new Event("scroll"));
+        return tick(50);
+      }).then(function () {
+        check("shown again after scrolling up by hand", downShown());
+      });
+    },
+    short_reply_scrolls_to_the_bottom: function () {
+      return inject({}).then(function () { open(); return fill(10); }).then(function () {
+        reply("Plans start at NPR 7,500 for 6 months.");
+        return send("price?");
+      }).then(function () {
+        check("conversation is scrollable", box().scrollHeight > box().clientHeight, box().scrollHeight + " vs " + box().clientHeight);
+        check("short reply: at the bottom", gapBelow() <= 2, gapBelow());
+        check("short reply: last message fully visible", lastMessage().getBoundingClientRect().bottom <= box().getBoundingClientRect().bottom + 1);
+        check("down button hidden", !downShown());
+      });
+    },
+    down_button_hidden_when_nothing_below: function () {
+      return inject({ "data-quick-replies": "Pricing|Free trial" }).then(function () {
+        open();
+        return tick(40);
+      }).then(function () {
+        check("hidden on a fresh chat", !downShown());
+        reply("Hello!");
+        return send("hi");
+      }).then(function () {
+        check("hidden after a short exchange", !downShown());
+      });
+    },
+    no_forced_scroll_when_reader_scrolled_up: function () {
+      var hold;
+      return inject({}).then(function () { open(); return fill(10); }).then(function () {
+        hold = holdNextReply();
+        q(".fw-input").value = "one more question";
+        q(".fw-send").click();
+        return tick(40);
+      }).then(function () {
+        check("own message scrolled to the bottom", gapBelow() <= 2, gapBelow());
+        box().scrollTop = 0; // the visitor scrolls up to reread
+        box().dispatchEvent(new Event("scroll"));
+        reply(longReply(40));
+        hold.release();
+        return tick(120);
+      }).then(function () {
+        check("view not moved when the reply arrives", box().scrollTop === 0, box().scrollTop);
+        check("down button tells them there is more", downShown());
+        reply("ok");
+        return send("next");
+      }).then(function () {
+        check("sending a message scrolls to the bottom again", gapBelow() <= 2, gapBelow());
+      });
+    },
+    reader_scrolled_up_short_reply_not_forced_either: function () {
+      var hold;
+      return inject({}).then(function () { open(); return fill(10); }).then(function () {
+        hold = holdNextReply();
+        q(".fw-input").value = "quick question";
+        q(".fw-send").click();
+        return tick(40);
+      }).then(function () {
+        box().scrollTop = 40;
+        box().dispatchEvent(new Event("scroll"));
+        reply("Short answer.");
+        hold.release();
+        return tick(120);
+      }).then(function () {
+        check("short reply does not pull the view down", box().scrollTop === 40, box().scrollTop);
+        check("down button shown", downShown());
       });
     },
     storage_blocked: function () {

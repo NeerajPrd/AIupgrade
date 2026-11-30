@@ -264,7 +264,13 @@
     ".fw-header-title{font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
     ".fw-close{background:none;border:none;color:#fff;cursor:pointer;font-size:20px;line-height:1;padding:4px;opacity:.9}" +
     ".fw-close:hover{opacity:1}" +
-    ".fw-messages{flex:1 1 auto;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;background:#f7f7f8}" +
+    ".fw-messages-wrap{flex:1 1 auto;min-height:0;position:relative;display:flex;flex-direction:column}" +
+    ".fw-messages{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px;background:#f7f7f8;overscroll-behavior:contain}" +
+    ".fw-scroll-down{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);width:34px;height:34px;border-radius:50%;border:none;" +
+    "background:" + PRIMARY_COLOR + ";color:#fff;font-size:18px;line-height:1;cursor:pointer;display:none;align-items:center;justify-content:center;" +
+    "box-shadow:0 2px 10px rgba(0,0,0,.25);padding:0;z-index:2}" +
+    ".fw-scroll-down.fw-show{display:flex}" +
+    ".fw-scroll-down:focus-visible{outline:2px solid #fff;outline-offset:-4px}" +
     ".fw-msg{max-width:80%;padding:9px 12px;border-radius:12px;font-size:13.5px;line-height:1.4;white-space:pre-wrap;word-wrap:break-word}" +
     ".fw-msg-user{align-self:flex-end;background:" + PRIMARY_COLOR + ";color:#fff;border-bottom-right-radius:3px}" +
     ".fw-msg-bot{align-self:flex-start;background:#fff;color:#1f2937;border:1px solid #e5e7eb;border-bottom-left-radius:3px}" +
@@ -360,6 +366,16 @@
 
   var messages = document.createElement("div");
   messages.className = "fw-messages";
+  var messagesWrap = document.createElement("div");
+  messagesWrap.className = "fw-messages-wrap";
+  // "↓": shown only while there is content below the visible part of the conversation.
+  var scrollDownBtn = document.createElement("button");
+  scrollDownBtn.type = "button";
+  scrollDownBtn.className = "fw-scroll-down";
+  scrollDownBtn.setAttribute("aria-label", "Scroll to the latest message");
+  scrollDownBtn.textContent = "\u2193";
+  messagesWrap.appendChild(messages);
+  messagesWrap.appendChild(scrollDownBtn);
 
   var inputRow = document.createElement("div");
   inputRow.className = "fw-input-row";
@@ -392,7 +408,7 @@
   handoffRow.appendChild(whatsappLink);
 
   panel.appendChild(header);
-  panel.appendChild(messages);
+  panel.appendChild(messagesWrap);
   panel.appendChild(handoffRow);
   panel.appendChild(inputRow);
 
@@ -555,9 +571,66 @@
     return parts.join("<br>");
   }
 
+  // ---- Scrolling
+  // The visitor's own messages always scroll to the bottom. A reply (or error) only moves the view
+  // if the visitor was at the bottom: then a reply taller than the message area is shown from its
+  // first line (8px below the top), and a shorter one scrolls to the bottom. Someone who scrolled
+  // up to read older messages is never moved; the "↓" button shows there is more below.
+  var NEAR_BOTTOM_PX = 24;
+  var ANCHOR_GAP_PX = 8;
+
+  function isNearBottom() {
+    return messages.scrollHeight - messages.scrollTop - messages.clientHeight <= NEAR_BOTTOM_PX;
+  }
+
+  function updateScrollButton() {
+    var below = messages.scrollHeight - messages.scrollTop - messages.clientHeight > 4;
+    if (below) scrollDownBtn.classList.add("fw-show");
+    else scrollDownBtn.classList.remove("fw-show");
+  }
+
+  function scrollToBottom(smooth) {
+    var top = messages.scrollHeight;
+    var reduceMotion = false;
+    try {
+      reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch (e) {}
+    if (smooth && !reduceMotion && typeof messages.scrollTo === "function") {
+      messages.scrollTo({ top: top, behavior: "smooth" });
+      // Browsers can pause smooth scrolling (background tabs, throttled frames): finish the job.
+      setTimeout(function () {
+        if (!isNearBottom()) messages.scrollTop = messages.scrollHeight;
+        updateScrollButton();
+      }, 700);
+    } else {
+      messages.scrollTop = top;
+    }
+    updateScrollButton();
+  }
+
+  // Put a reply in view: long ones from their first line, short ones by scrolling to the bottom.
+  function showReply(el) {
+    var visible = messages.clientHeight - 2 * ANCHOR_GAP_PX;
+    if (el.offsetHeight > visible) {
+      var offset = el.getBoundingClientRect().top - messages.getBoundingClientRect().top;
+      messages.scrollTop = messages.scrollTop + offset - ANCHOR_GAP_PX;
+      updateScrollButton();
+    } else {
+      scrollToBottom(false);
+    }
+  }
+
+  messages.addEventListener("scroll", updateScrollButton, { passive: true });
+  scrollDownBtn.addEventListener("click", function () {
+    scrollToBottom(true);
+  });
+
   // plainText forces textContent even for bot-styled messages (used for the
   // site-supplied welcome message, which is never rendered as HTML).
-  function addMessage(text, kind, plainText) {
+  // wasAtBottom: whether the visitor was at the bottom before this reply (measured by the caller
+  // when something else, like the typing indicator, changed the conversation first).
+  function addMessage(text, kind, plainText, wasAtBottom) {
+    var stick = wasAtBottom === undefined ? isNearBottom() : wasAtBottom;
     var el = document.createElement("div");
     el.className = "fw-msg " + (kind === "user" ? "fw-msg-user" : kind === "error" ? "fw-msg-error" : "fw-msg-bot");
     if (kind === "bot" && !plainText) {
@@ -567,7 +640,9 @@
       el.textContent = text; // user input and static error strings stay plain text.
     }
     messages.appendChild(el);
-    messages.scrollTop = messages.scrollHeight;
+    if (kind === "user") scrollToBottom(false);
+    else if (stick) showReply(el);
+    else updateScrollButton();
     return el;
   }
 
@@ -577,8 +652,10 @@
     el.setAttribute("role", "status");
     el.setAttribute("aria-label", AGENT_NAME + " is typing");
     el.innerHTML = '<span class="fw-dot"></span><span class="fw-dot"></span><span class="fw-dot"></span>';
+    var stick = isNearBottom();
     messages.appendChild(el);
-    messages.scrollTop = messages.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else updateScrollButton();
     return el;
   }
 
@@ -604,8 +681,10 @@
       });
       chipsEl.appendChild(chip);
     });
+    var stick = isNearBottom();
     messages.appendChild(chipsEl);
-    messages.scrollTop = messages.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else updateScrollButton();
   }
 
   // WhatsApp handoff: the link carries the visitor's latest question so they don't retype it.
@@ -624,8 +703,10 @@
       ? "Hi, I was chatting with " + AGENT_NAME + " on your website. My question: " + question
       : "Hi, I was chatting with " + AGENT_NAME + " on your website and would like to talk to someone.";
     whatsappLink.href = "https://wa.me/" + digits + "?text=" + encodeURIComponent(text);
+    var stick = isNearBottom();
     handoffRow.classList.add("fw-show");
-    messages.scrollTop = messages.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else updateScrollButton();
   }
 
   // Ask the server for this assistant's settings the first time the chat opens. The branding
@@ -767,26 +848,28 @@
         });
       })
       .then(function (data) {
+        var stick = isNearBottom();
         typingEl.remove();
         if (data && data.conversation_id && data.conversation_id !== conversationId) {
           conversationId = data.conversation_id;
           saveConversationId(conversationId);
         }
-        addMessage((data && data.response) || "", "bot");
+        addMessage((data && data.response) || "", "bot", false, stick);
         showWhatsApp(data && data.handoff && data.handoff.whatsapp);
       })
       .catch(function (err) {
+        var stick = isNearBottom();
         typingEl.remove();
         if (err && err.name === "AbortError") {
-          addMessage(TIMEOUT_ERROR_MESSAGE, "error");
+          addMessage(TIMEOUT_ERROR_MESSAGE, "error", false, stick);
         } else if (err && err.kind === "http") {
           if (err.code === "conversation_not_found") clearConversationId();
-          addMessage(friendlyErrorFor(err.response, err.code, err.message), "error");
+          addMessage(friendlyErrorFor(err.response, err.code, err.message), "error", false, stick);
         } else if (err && err.kind === "parse") {
-          addMessage(DEFAULT_ERROR_MESSAGE, "error");
+          addMessage(DEFAULT_ERROR_MESSAGE, "error", false, stick);
         } else {
           // fetch() itself rejected: offline, DNS failure, CORS rejection, etc.
-          addMessage(NETWORK_ERROR_MESSAGE, "error");
+          addMessage(NETWORK_ERROR_MESSAGE, "error", false, stick);
         }
       })
       .then(function () {
